@@ -58,7 +58,7 @@ Known limits:
 | `bun run dev` | Start Vite only. |
 | `bun run tauri dev` | Start the desktop app in development. |
 | `bun run build` | Type-check and build the frontend. |
-| `bun test` | Run the frontend suites: asset pipeline and the UI flow (`index.html` + `src/main.ts` on happy-dom with mocked Tauri IPC). |
+| `bun test` | Run the frontend suites: formatting, asset pipeline and the UI flow (`index.html` + `src/main.ts` on happy-dom with mocked Tauri IPC). |
 | `bun run tauri build` | Build the release app (`src-tauri/target/release/chronorift.exe`) and its per-user NSIS installer in Spanish and English, with a language selector at start (`src-tauri/target/release/bundle/nsis/ChronoRift_<version>_x64-setup.exe`). |
 | `cargo test --manifest-path src-tauri/Cargo.toml` | Run Rust tests, including the client E2E against a local HTTP CDN. No network or real files needed. |
 | `cargo fmt --manifest-path src-tauri/Cargo.toml --check` | Check Rust formatting. |

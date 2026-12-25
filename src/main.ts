@@ -155,6 +155,7 @@ const SPEED_PULSE_MS = 1_000;
 // Imágenes de la biblioteca que se decodifican a la vez y cuántas se guardan en memoria.
 const WARM_WORKERS = 2;
 const WARM_LIMIT = 3_000;
+const PREFETCH_WORKERS = 3;
 const DATA_DRAGON = "https://ddragon.leagueoflegends.com";
 // Plataforma de Riot (del nombre del archivo) → región en las URL de League of Graphs.
 const LEAGUE_OF_GRAPHS_REGIONS: Record<string, string> = {
@@ -272,6 +273,11 @@ let rowsLibrary: ReplayLibrary | null = null;
 // Solo la lectura de estados más reciente se aplica.
 let statusRun = 0;
 let installedRun = 0;
+let vanguardRun = 0;
+// Lecturas de `inspect_replay` en curso por ruta e idioma: prefetch y selección comparten la misma.
+const pendingInspections = new Map<string, Promise<ReplayInspection>>();
+// Solo los nombres del idioma y parche más recientes se aplican.
+let namesRun = 0;
 // Descarga detenida que el backend todavía está cerrando. Un plan o una descarga nueva la esperan:
 // si no, el backend los rechazaría con "Ya hay una descarga en curso.".
 let stoppedInstall: Promise<void> | null = null;
@@ -689,8 +695,10 @@ function rereadReplayNotes() {
   const replay = state.replay;
   if (!replay?.notes.length) return;
   const generation = state.libraryRun;
+  const language = currentLanguage();
   invoke<ReplayInspection>("inspect_replay", { path: replay.path }).then(
     (fresh) => {
+      if (language !== currentLanguage()) return;
       if (generation === state.libraryRun) state.inspections.set(fresh.path, fresh);
       if (state.replay?.path === fresh.path) showReplay(fresh);
     },
@@ -848,7 +856,10 @@ async function loadSettings() {
 
 // El backend normaliza la ruta (una raíz de unidad pasa a <unidad>\ChronoRift) y no crea nada.
 async function saveClientsRoot(path: string) {
-  if (!path.trim()) return false;
+  if (!path.trim()) {
+    el.installFolder.value = state.settings.clientsRoot ?? "";
+    return false;
+  }
   try {
     const previous = state.settings.clientsRoot;
     state.settings = await invoke<AppSettings>("set_clients_root", { path });
@@ -900,6 +911,7 @@ async function chooseLibrary() {
 async function loadLibrary(path: string) {
   if (state.libraryBusy) return;
   state.libraryBusy = true;
+  pendingInspections.clear();
   renderLibrary();
   try {
     const library = await invoke<ReplayLibrary>("inspect_replay_folder", { path });
@@ -1076,18 +1088,42 @@ async function refreshInstalledClients() {
 }
 
 async function loadChampionNames(library: ReplayLibrary) {
+  const run = ++namesRun;
   const patches = library.entries
     .map((entry) => entry.patch)
     .filter((patch): patch is string => !!patch)
     .sort(compareVersions);
   const newest = patches[patches.length - 1];
-  if (!newest) return;
-  try {
-    state.names = await dataDragon(`${newest}.1`);
-    renderLibrary();
-  } catch {
-    // Sin nombres localizados se muestran los identificadores de Riot.
+  if (!newest) {
+    if (state.names !== null) {
+      state.names = null;
+      renderLibrary();
+    }
+    return;
   }
+  let names: DataDragonAssets | null = null;
+  try {
+    names = await dataDragon(`${newest}.1`);
+  } catch {
+    // Sin nombres localizados del idioma nuevo no se conservan los del anterior.
+  }
+  if (run !== namesRun) return;
+  state.names = names;
+  renderLibrary();
+}
+
+function inspectReplay(path: string) {
+  const key = `${currentLanguage()}\n${path}`;
+  let pending = pendingInspections.get(key);
+  if (!pending) {
+    pending = invoke<ReplayInspection>("inspect_replay", { path });
+    pendingInspections.set(key, pending);
+    const settle = () => {
+      if (pendingInspections.get(key) === pending) pendingInspections.delete(key);
+    };
+    pending.then(settle, settle);
+  }
+  return pending;
 }
 
 async function selectReplay(path: string) {
@@ -1105,10 +1141,16 @@ async function selectReplay(path: string) {
   renderLibrary();
   renderMatch();
   try {
-    const replay = await invoke<ReplayInspection>("inspect_replay", { path });
-    // Lo leído antes de otro escaneo no entra en la caché del nuevo.
-    if (generation === state.libraryRun) state.inspections.set(path, replay);
-    if (run === state.replayRun) showReplay(replay);
+    for (;;) {
+      const language = currentLanguage();
+      const replay = await inspectReplay(path);
+      if (run !== state.replayRun) return;
+      if (language !== currentLanguage()) continue;
+      // Lo leído antes de otro escaneo no entra en la caché del nuevo.
+      if (generation === state.libraryRun) state.inspections.set(path, replay);
+      showReplay(replay);
+      return;
+    }
   } catch (error) {
     if (run !== state.replayRun) return;
     clearSelection();
@@ -1152,15 +1194,16 @@ async function prefetchLibrary(library: ReplayLibrary) {
   const worker = async () => {
     for (let entry = queue.shift(); entry && run === state.libraryRun; entry = queue.shift()) {
       if (state.inspections.has(entry.path)) continue;
+      const language = currentLanguage();
       try {
-        const replay = await invoke<ReplayInspection>("inspect_replay", { path: entry.path });
-        if (run === state.libraryRun) state.inspections.set(entry.path, replay);
+        const replay = await inspectReplay(entry.path);
+        if (run === state.libraryRun && language === currentLanguage()) state.inspections.set(entry.path, replay);
       } catch {
         // Se vuelve a intentar al elegirla, y ahí se muestra el error.
       }
     }
   };
-  await Promise.all([worker(), worker(), worker()]);
+  await Promise.all(Array.from({ length: PREFETCH_WORKERS }, worker));
   if (run === state.libraryRun) void warmLibraryImages();
 }
 
@@ -1237,11 +1280,12 @@ function communityDragon(patch: string) {
 async function enrichMatch(replay: ReplayInspection, keep = false) {
   if (replay.status !== "parsed" || !replay.patch) return;
   const run = ++state.assetRun;
+  const language = currentLanguage();
   const [data, community] = await Promise.allSettled([
     dataDragon(replay.dataDragonVersion ?? `${replay.patch}.1`),
     communityDragon(replay.patch),
   ]);
-  if (run !== state.assetRun || state.replay?.path !== replay.path) return;
+  if (run !== state.assetRun || language !== currentLanguage() || state.replay?.path !== replay.path) return;
   state.dataDragon = data.status === "fulfilled" ? data.value : keep ? state.dataDragon : null;
   state.communityDragon = community.status === "fulfilled" ? community.value : keep ? state.communityDragon : null;
   renderMatchBody();
@@ -1980,12 +2024,14 @@ function replaysOf(version: string) {
 
 // Solo lectura: ChronoRift nunca detiene Vanguard ni cambia su configuración.
 async function refreshVanguard() {
+  const run = ++vanguardRun;
   let next: VanguardState = "unknown";
   try {
     next = await invoke<VanguardState>("vanguard_status");
   } catch {
     // Sin respuesta del backend el estado queda desconocido y no se muestra.
   }
+  if (run !== vanguardRun) return;
   if (next === state.vanguard) return;
   // Un inicio fallido con Vanguard activo deja de ser el estado actual cuando se detiene.
   if (state.vanguard === "running" && state.launch?.state === "error") state.launch = null;
@@ -2846,15 +2892,23 @@ function renderPlayerTable(replay: ReplayInspection) {
       h("div", { class: "group-label side-label", text: sideLabel(side).toUpperCase(), dataset: teamData(side) }),
       ...replay.players
         .filter((player) => player.team === side)
-        .map((player) =>
-          h(
+        .map((player) => {
+          const champion = championName(player.champion);
+          const pos = POSITIONS[player.position] ?? "";
+          const summary = columns
+            .map(([label, value, format]) => `${label.toLowerCase()} ${format(value(player))}`)
+            .join(", ");
+          return h(
             "div",
-            { class: `ptable__row${player.name === state.owner ? " is-owner" : ""}` },
+            {
+              class: `ptable__row${player.name === state.owner ? " is-owner" : ""}`,
+              attrs: { role: "group", "aria-label": `${champion}${pos ? ` (${pos})` : ""}; ${summary}` },
+            },
             h(
               "span",
               { class: "ptable__name" },
-              h("span", { class: "ptable__champ", text: championName(player.champion) }),
-              h("span", { class: "ptable__pos", text: POSITIONS[player.position] ?? "" }),
+              h("span", { class: "ptable__champ", text: champion }),
+              h("span", { class: "ptable__pos", text: pos }),
             ),
             ...columns.map(([label, value, format], index) => {
               const amount = value(player);
@@ -2865,8 +2919,8 @@ function renderPlayerTable(replay: ReplayInspection) {
                 h("span", { class: "cell__value", text: format(amount) }),
               );
             }),
-          ),
-        ),
+          );
+        }),
     ]),
   );
 }
@@ -3073,7 +3127,9 @@ function renderClients() {
   const ready = rows.filter((row) => row.known && row.status?.state === "ready").length;
   el.clientsInstalled.textContent = rows.length && known ? `${ready}/${rows.length}` : "—";
   const bytes = rows.reduce((total, row) => total + (row.status?.installedBytes ?? 0), 0);
-  el.clientsBytes.textContent = state.settings.clientsRoot && !state.statusesError ? formatBytes(bytes) : "—";
+  el.clientsBytes.textContent = state.settings.clientsRoot && rows.length && known && !state.statusesError
+    ? formatBytes(bytes)
+    : "—";
   el.buildsCount.textContent = String(rows.length);
   // La lista se rehace entera; el foco vuelve al mismo botón de la misma compilación.
   const focused = buildActionKey(document.activeElement);

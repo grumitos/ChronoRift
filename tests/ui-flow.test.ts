@@ -214,7 +214,10 @@ const staticData: Record<string, unknown> = {
   [`${DD}/api/versions.json`]: ["16.19.1", "16.18.1", "16.17.1"],
   [`${DD}/cdn/16.18.1/data/es_MX/champion.json`]: {
     data: Object.fromEntries(
-      champions.map((id) => [id, { id, name: id === "MonkeyKing" ? "Wukong" : id, image: { full: `${id}.png` } }]),
+      champions.map((id) => [
+        id,
+        { id, name: id === "MonkeyKing" ? "Wukong" : id === "Smolder" ? "Brasal" : id, image: { full: `${id}.png` } },
+      ]),
     ),
   },
   [`${DD}/cdn/16.18.1/data/es_MX/item.json`]: {
@@ -259,6 +262,16 @@ let heldCancel: (() => void) | null = null;
 // Lecturas de repeticiones retenidas hasta que la prueba las suelta.
 let holdInspect = false;
 const heldInspects: Array<() => void> = [];
+// Las repeticiones devuelven una nota en el idioma vigente al invocar `inspect_replay`.
+let localizeNotes = false;
+// Respuestas de estado y Vanguard retenidas hasta que la prueba las suelta.
+let holdStatuses = false;
+const heldStatuses: Array<() => void> = [];
+let holdVanguard = false;
+const heldVanguards: Array<() => void> = [];
+// Respuesta HTTP retenida por URL de origen (sin el prefijo de la caché).
+let holdFetchUrl: string | null = null;
+const heldFetches: Array<() => void> = [];
 // Estado en disco que devuelve el backend simulado para cada versión de repetición; `build` es otra
 // compilación del mismo parche instalada en su lugar.
 type Disk = { state: string; installedBytes: number; totalInstallBytes: number | null; build?: string };
@@ -325,12 +338,19 @@ async function backend(cmd: string, args: any) {
     case "inspect_replay_folder":
       if (folderFailure) throw folderFailure;
       return args.path === REPLAY_DIR ? library : { folderPath: args.path, entries: [], failures: [] };
-    case "inspect_replay":
-      if (holdInspect) return new Promise((resolve) => heldInspects.push(() => resolve(replays[args.path])));
-      return replays[args.path];
-    case "client_statuses":
+    case "inspect_replay": {
+      const replay = localizeNotes
+        ? { ...replays[args.path], notes: [settings.language === "es" ? "Nota en español" : "Note in English"] }
+        : replays[args.path];
+      if (holdInspect) return new Promise((resolve) => heldInspects.push(() => resolve(replay)));
+      return replay;
+    }
+    case "client_statuses": {
       unavailable(args.clientsRoot);
-      return Object.fromEntries(args.versions.map((version: string) => [version, localStatus(version)]));
+      const statuses = Object.fromEntries(args.versions.map((version: string) => [version, localStatus(version)]));
+      if (holdStatuses) return new Promise((resolve) => heldStatuses.push(() => resolve(statuses)));
+      return statuses;
+    }
     case "list_clients":
       unavailable(args.clientsRoot);
       return Object.keys(disk).filter((version) => disk[version].state !== "missing").map(localStatus);
@@ -354,6 +374,10 @@ async function backend(cmd: string, args: any) {
       if (launchFailure) throw launchFailure;
       return null;
     case "vanguard_status":
+      if (holdVanguard) {
+        const value = vanguard;
+        return new Promise((resolve) => heldVanguards.push(() => resolve(value)));
+      }
       return vanguard;
     default:
       throw new Error(`Unexpected command ${cmd}`);
@@ -428,9 +452,13 @@ beforeAll(async () => {
     // Solo responde lo que llega por la caché: una petición directa al CDN queda en 404.
     const upstream = fromCache(url);
     const body = upstream ? staticData[upstream] : undefined;
-    return body === undefined
-      ? new Response("not found", { status: 404 })
-      : new Response(JSON.stringify(body), { status: 200 });
+    if (body === undefined) return new Response("not found", { status: 404 });
+    if (holdFetchUrl && upstream === holdFetchUrl) {
+      return new Promise<Response>((resolve) => {
+        heldFetches.push(() => resolve(new Response(JSON.stringify(body), { status: 200 })));
+      });
+    }
+    return new Response(JSON.stringify(body), { status: 200 });
   }) as typeof fetch;
 
   const { mockIPC } = await import("@tauri-apps/api/mocks");
@@ -513,7 +541,7 @@ describe("library → match → client → launch", () => {
     holdInspect = true;
     dialogAnswers.push(REPLAY_DIR);
     click("#open-library");
-    await waitFor(() => heldInspects.length === 3, "held replay reads");
+    await waitFor(() => heldInspects.length === 2, "held replay reads");
     expect(el("#replay-workspace").hidden).toBe(true);
     dialogAnswers.push(OTHER_DIR);
     click("#open-library");
@@ -720,7 +748,13 @@ describe("library → match → client → launch", () => {
     expect(towers.querySelectorAll(".compare-row__value")[1].classList.contains("is-lead")).toBe(true);
     expect(document.querySelectorAll("#damage-chart .dmg-row")).toHaveLength(10);
     expect(el("#damage-chart .dmg-row.is-owner").querySelectorAll(".dmg-row__stack span")).toHaveLength(3);
-    expect(document.querySelectorAll("#player-table .ptable__row:not(.ptable__row--head)")).toHaveLength(10);
+    const ptableRows = [...document.querySelectorAll<HTMLElement>("#player-table .ptable__row:not(.ptable__row--head)")];
+    expect(ptableRows).toHaveLength(10);
+    expect(ptableRows[0].getAttribute("role")).toBe("group");
+    const ptableLabel = ptableRows[0].getAttribute("aria-label") ?? "";
+    expect(ptableLabel).toMatch(/^Urgot \(TOP\); /);
+    expect(ptableLabel).toContain("oro/min");
+    expect(ptableLabel).toContain("daño recibido");
 
     click(".tab[data-tab='file']");
     expect(text("#file-facts")).toContain(REPLAY_A);
@@ -1071,6 +1105,12 @@ describe("library → match → client → launch", () => {
     expect(called("set_clients_root").at(-1)?.args).toEqual({ path: "E:\\" });
     await waitFor(() => el<HTMLInputElement>("#install-folder").value === "E:\\ChronoRift", "field value");
 
+    // Un valor en blanco no se guarda: el campo vuelve a la carpeta vigente sin llamar al backend.
+    const rootWrites = called("set_clients_root").length;
+    typeInto("#install-folder", "   ", ["change"]);
+    await waitFor(() => el<HTMLInputElement>("#install-folder").value === "E:\\ChronoRift", "restored folder");
+    expect(called("set_clients_root")).toHaveLength(rootWrites);
+
     // La carpeta elegida está en un USB desconectado: la lectura falla con el texto del backend.
     unavailableRoot = "D:\\Clientes LoL";
     dialogAnswers.push("D:\\Clientes LoL");
@@ -1104,7 +1144,20 @@ describe("library → match → client → launch", () => {
     const kdaRatio = () => text("#teams .sb-player.is-owner .kda__ratio");
     expect(kdaRatio()).toBe("6,00");
 
+    // Cambiar es → en → es con la respuesta inglesa todavía en camino: la vieja no pisa el español.
     click(".nav-item[data-view='clients']");
+    holdFetchUrl = `${DD}/cdn/16.18.1/data/en_US/champion.json`;
+    click("#app-language [data-language='en']");
+    await waitFor(() => heldFetches.length === 1, "held English champion fetch");
+    click("#app-language [data-language='es']");
+    await waitFor(() => called("set_language").at(-1)?.args.language === "es", "back to Spanish");
+    expect(document.querySelector(".replay-row .replay-row__name")?.textContent).toBe("Brasal");
+    holdFetchUrl = null;
+    for (const release of heldFetches.splice(0)) release();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(document.querySelector(".replay-row .replay-row__name")?.textContent).toBe("Brasal");
+    expect(el("#teams .slot--item").getAttribute("title")).toBe("Filo de la tormenta");
+
     click("#app-language [data-language='en']");
     click(".nav-item[data-view='library']");
     await waitFor(() => called("set_language").at(-1)?.args.language === "en", "saved English");
@@ -1124,5 +1177,71 @@ describe("library → match → client → launch", () => {
     // Las imágenes no dependen del idioma: el parche sigue anotado como descargado.
     expect(JSON.parse(localStorage.getItem("chronorift.prefetchedPatches") ?? "[]")).toEqual(["16.18"]);
     expect(called("prefetch_assets")).toHaveLength(1);
+  });
+
+  test("an older vanguard_status response cannot overwrite a newer one", async () => {
+    expect(text("#client-status-text")).toBe("Ready");
+    holdVanguard = true;
+    vanguard = "running";
+    window.dispatchEvent(new Event("focus"));
+    await waitFor(() => heldVanguards.length === 1, "first vanguard read");
+    vanguard = "stopped";
+    window.dispatchEvent(new Event("focus"));
+    await waitFor(() => heldVanguards.length === 2, "second vanguard read");
+
+    // La lectura más nueva (detenido) llega primero; la vieja (activo) no debe pisarla.
+    const [older, newer] = heldVanguards.splice(0);
+    newer();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(text("#client-status-text")).toBe("Ready");
+    older();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(text("#client-status-text")).toBe("Ready");
+    expect(el("#client-glyph").dataset.state).toBe("ready");
+    holdVanguard = false;
+  });
+
+  test("unknown client statuses show — for #clients-bytes until client_statuses resolves", async () => {
+    click(".nav-item[data-view='clients']");
+    await waitFor(() => document.querySelectorAll("#builds-list .builds__row").length === 2, "known build rows");
+
+    holdStatuses = true;
+    const statusReads = called("client_statuses").length;
+    typeInto("#install-folder", "G:\\ChronoRift", ["change"]);
+    await waitFor(() => called("client_statuses").length > statusReads, "held status read");
+    // Un render mientras la lectura sigue pendiente muestra — en lugar de 0 B o una suma parcial.
+    click(".nav-item[data-view='clients']");
+    expect(text("#clients-bytes")).toBe("—");
+    expect(text("#clients-installed")).toBe("—");
+
+    holdStatuses = false;
+    for (const release of heldStatuses.splice(0)) release();
+    await waitFor(() => text("#clients-bytes") !== "—", "known client bytes");
+    expect(text("#clients-bytes")).toBe("29.3 GiB");
+  });
+
+  test("a replay read for the previous language is neither shown nor cached after switching", async () => {
+    const original = replays[REPLAY_A];
+    replays[REPLAY_A] = { ...original, players: [], teams: [], notes: [] };
+    localizeNotes = true;
+    try {
+      click(".nav-item[data-view='library']");
+      click(".tab[data-tab='board']");
+      holdInspect = true;
+      click("#refresh-library");
+      await waitFor(() => heldInspects.length === 2, "held replay reads");
+      click("#app-language [data-language='es']");
+      await waitFor(() => called("set_language").at(-1)?.args.language === "es", "saved Spanish");
+      holdInspect = false;
+      for (const release of heldInspects.splice(0)) release();
+      await waitFor(() => text("#teams") === "Nota en español", "localized replay note");
+      expect(text("#teams .muted")).toBe("Nota en español");
+      expect(document.body.textContent).not.toContain("Note in English");
+    } finally {
+      holdInspect = false;
+      localizeNotes = false;
+      replays[REPLAY_A] = original;
+      for (const release of heldInspects.splice(0)) release();
+    }
   });
 });
